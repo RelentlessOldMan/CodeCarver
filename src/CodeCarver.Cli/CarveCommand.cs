@@ -687,6 +687,7 @@ public static class CarveCommand
             linkSteps.AddRange(BuildLogScraper.ParseToolSteps(logText, scrape).Select(t => cv.PathMap.Count == 0 ? t : t with
             {
                 Directory = MapPath(t.Directory),
+                Tool = MapPath(t.Tool),   // a toolchain in the tree: its install dir holds the crt objects the link takes
                 Arguments = CompilerPreprocess.MapArguments(t.Arguments, MapPath)
                     .Select(a => a.StartsWith("-L", StringComparison.Ordinal) && a.Length > 2 ? "-L" + MapPath(a[2..]) : a).ToList(),
             }));
@@ -2722,15 +2723,22 @@ public static class CarveCommand
                     summary[$"buildLog.{i + 1}.commands"] = cmds.Count;
                     summary[$"buildLog.{i + 1}.links"] = one.Links;
                     summary[$"buildLog.{i + 1}.inputsNotFromLog"] = one.InputsNotFromLog;
+                    summary[$"buildLog.{i + 1}.inputsFromToolchain"] = one.InputsFromToolchain;
                     if (one.InputsNotFromLog <= 0) continue;
-                    var suspect = one.InputFilesNotFromLog.Count(MayBeSkippedCompile) + one.UnresolvedLibraries;
-                    summary[$"buildLog.{i + 1}.inputsWithSourceInTree"] = suspect;
+                    var suspectFiles = one.InputFilesNotFromLog.Where(MayBeSkippedCompile).ToList();
+                    var suspect = suspectFiles.Count + one.UnresolvedLibraries;
+                    summary[$"buildLog.{i + 1}.inputsWithSourceInTree"] = suspectFiles.Count;
+                    summary[$"buildLog.{i + 1}.unresolvedLibraries"] = one.UnresolvedLibraries;
                     if (suspect > 0)
                     {
                         notWhole++;
+                        // Named here (local output only), so the log's owner can see which inputs to look at.
+                        var named = suspectFiles.Select(f => Path.GetRelativePath(dir, f))
+                            .Concat(one.UnresolvedLibraryNames.Select(n => $"-l{n} (found nowhere)")).ToList();
                         err.WriteLine($"  build   : WARNING - build log {i + 1} ('{log}'): its links take {suspect:N0} object(s) or archive(s) "
                             + "no compile in it wrote, named for a source in the tree. Likely an incremental or partial log (or one that links "
-                            + "another build's output): capture a clean, full build.");
+                            + "another build's output): capture a clean, full build. They are: "
+                            + string.Join(", ", named.Take(10)) + (named.Count > 10 ? $", and {named.Count - 10:N0} more" : "") + ".");
                     }
                     else
                     {

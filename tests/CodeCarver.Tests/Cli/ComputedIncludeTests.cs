@@ -117,17 +117,21 @@ public class ComputedIncludeTests
 
 
     // A config header picks the register header per build in #if/#elif: each branch's header may be what a compile used,
-    // so all stay and the include is resolved; one no branch names goes.
+    // so all stay and the include is resolved; one no branch names goes. The headers define nothing main uses, so only
+    // the include can keep them, and every value is a quoted name (one with a comment after it), from the config header
+    // itself and from a file that includes it.
+    const string RegsCfg = "#if defined KQ_FOR_A\n#define KQ_REGS_HDR \"kq_regs_a.h\" /* board A */\n#elif defined KQ_FOR_B\n"
+                         + "#  define KQ_REGS_HDR \"kq_regs_b.h\"\n#else\n#define KQ_REGS_HDR \"kq_regs_c.h\" // the rest\n#endif\n";
+
     [Fact]
     public void ComputedInclude_OfAHeaderMacroTheTreeDefinesPerBranch_KeepsEachBranchsHeader()
     {
         using var t = new TreeCarve()
-            .W("inc/kq_cfg.h", "#if defined KQ_FOR_A\n#define KQ_REGS_HDR \"kq_regs_a.h\"\n#elif defined KQ_FOR_B\n"
-                             + "#define KQ_REGS_HDR \"kq_regs_b.h\"\n#else\n#define KQ_REGS_HDR <kq_regs_c.h>\n#endif\n")
-            .W("main.c", "#include \"kq_cfg.h\"\n#include KQ_REGS_HDR\nint main(void){ return KQ_REG_ID; }\n")
-            .W("inc/kq_regs_a.h", "#define KQ_REG_ID 1\n")
-            .W("inc/kq_regs_b.h", "#define KQ_REG_ID 2\n")
-            .W("inc/kq_regs_c.h", "#define KQ_REG_ID 3\n")
+            .W("inc/kq_cfg.h", RegsCfg + "#include KQ_REGS_HDR\n")
+            .W("main.c", "#include \"kq_cfg.h\"\n#include KQ_REGS_HDR\nint main(void){ return 0; }\n")
+            .W("inc/kq_regs_a.h", "#define KQ_REGS_A_ONLY 1\n")
+            .W("inc/kq_regs_b.h", "#define KQ_REGS_B_ONLY 2\n")
+            .W("inc/kq_regs_c.h", "#define KQ_REGS_C_ONLY 3\n")
             .W("inc/kq_spare.h", "#define KQ_SPARE 1\n");
         t.Compile("main.c", $"-I{t.S("inc")} -DKQ_FOR_A");
         var r = t.Carve();
@@ -137,6 +141,33 @@ public class ComputedIncludeTests
         Assert.True(t.Kept("inc/kq_regs_c.h"), r.Out + r.Err);
         Assert.False(t.Kept("inc/kq_spare.h"), r.Out + r.Err);
         Assert.Contains("includes.computedUnresolved = 0", t.Summary);
+    }
+
+    // The same at graph level: each includer's include edges are the three branch headers, not every file.
+    [Fact]
+    public void ComputedInclude_OfAHeaderMacroTheTreeDefinesPerBranch_IsAnEdgeToEachBranchsHeader()
+    {
+        var files = new List<(string, string)>
+        {
+            ("inc/kq_cfg.h", RegsCfg + "#include KQ_REGS_HDR\n"),
+            ("main.c", "#include \"inc/kq_cfg.h\"\n#include KQ_REGS_HDR\nint main(void){ return 0; }\n"),
+            ("inc/kq_regs_a.h", "#define KQ_REGS_A_ONLY 1\n"),
+            ("inc/kq_regs_b.h", "#define KQ_REGS_B_ONLY 2\n"),
+            ("inc/kq_regs_c.h", "#define KQ_REGS_C_ONLY 3\n"),
+            ("inc/kq_spare.h", "#define KQ_SPARE 1\n"),
+        };
+        using var fe = new CodeCarver.Frontend.CFrontEnd();
+        var graph = fe.BuildGraph(files);
+        foreach (var includer in new[] { "main.c", "inc/kq_cfg.h" })
+        {
+            var id = graph.Nodes.Single(n => n.Kind == CodeCarver.Core.Graph.NodeKind.File && n.Name == includer).Id;
+            var included = graph.OutEdges(id).Where(e => e.Kind == CodeCarver.Core.Graph.EdgeKind.Includes)
+                                .Select(e => graph.GetNode(e.To).Name).ToList();
+            Assert.Contains("inc/kq_regs_a.h", included);
+            Assert.Contains("inc/kq_regs_b.h", included);
+            Assert.Contains("inc/kq_regs_c.h", included);
+            Assert.DoesNotContain("inc/kq_spare.h", included);
+        }
     }
 
     // languages = ["c"] and the log compiles a .cpp: it is code, so the header only it includes stays.

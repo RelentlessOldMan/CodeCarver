@@ -344,8 +344,8 @@ public static class PreprocessorScanner
         return inComment;
     }
 
-    /// <summary>Remove /* */ and // comments from a joined directive line.</summary>
-    private static string StripComments(string s)
+    /// <summary>Remove /* */ and // comments from a joined directive line (string and char literals kept as they are).</summary>
+    public static string StripComments(string s)
     {
         if (!s.Contains('/')) return s;
         var sb = new System.Text.StringBuilder(s.Length);

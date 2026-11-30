@@ -114,9 +114,12 @@ Every carve is sound with just `entryPoints`. Each extra input lets it carve **t
 > With several logs, each is also checked on its own, in the order the config names them:
 > `buildLog.<n>.commands`, `buildLog.<n>.links` and `buildLog.<n>.inputsNotFromLog`, and a warning naming each log
 > whose links take objects or archives no compile in it wrote and that a source in the tree is named for
-> (`buildLog.<n>.inputsWithSourceInTree`; `link.logsNotWhole` of such logs). An object, or an archive whose members,
-> no source in the tree is named for was shipped built (a vendor library or blob): a log whose only such inputs are
-> these reads as whole, and a note says so (`link.logsLinkingOnlyPrebuilt`). A log of the first kind is
+> (`buildLog.<n>.inputsWithSourceInTree`, plus `buildLog.<n>.unresolvedLibraries` for `-l` libraries found nowhere in
+> a directory of the build's; `link.logsNotWhole` of such logs). The warning names those inputs. An object, or an
+> archive whose members, no source in the tree is named for was shipped built (a vendor library or blob): a log whose
+> only such inputs are these reads as whole, and a note says so (`link.logsLinkingOnlyPrebuilt`). Files under the
+> install directory of a tool the log runs (the crt start and end objects a link takes, even from a toolchain kept in
+> the tree) are the toolchain's and never count (`buildLog.<n>.inputsFromToolchain`). A log of the first kind is
 > incremental or partial, or links another log's output; the carve treats the logs together either way, so this
 > only says which log to capture again.
 
@@ -481,7 +484,8 @@ runLineCoverage = ["cov.txt"]
   A computed `#include MACRO` follows the macro's value from the tree or from the logs' `-D` flags, including a
   string value (`-DHDR=\"board.h\"`); when compiles give it different values, every header they name is kept.
   A header-name value the tree itself defines (`#define HDR "board_a.h"`, often one per `#if`/`#elif` branch of a
-  config header) counts too: every header its branches name is kept, since any may be what a compile took.
+  config header, with or without a comment after the value) counts too: every header its branches name is kept,
+  since any may be what a compile took.
   If it names no header with what the carve sees (the macro comes from a forced include, the toolchain, or a
   flag the log doesn't show), the file is taken to include every file the traced build opened, or every file
   without a whole build trace, and a warning names it (key `includes.computedUnresolved`). Of those,

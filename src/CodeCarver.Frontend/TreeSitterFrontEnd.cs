@@ -1088,7 +1088,7 @@ public abstract class TreeSitterFrontEnd : ICarveFrontEnd
                 var before = b.Bodies.Count;
                 if (b.Bodies.Count < 8) b.Bodies.Add(body);
                 if (fn) continue;
-                var value = SourceText.CodeOnly(body).Trim();
+                var value = PreprocessorScanner.StripComments(body).Trim();
                 if (_headerNameMacros.TryGetValue(name, out var hv))
                 {
                     if (hv is null || hv.Contains(value)) continue;
@@ -1098,7 +1098,7 @@ public abstract class TreeSitterFrontEnd : ICarveFrontEnd
                 else if (HeaderNameBody.IsMatch(value))
                     // The bodies before this one are those kept in `bodies`, unless it was already full: then some were let go.
                     _headerNameMacros[name] = before >= 8 ? null
-                        : b.Bodies.Select(x => SourceText.CodeOnly(x).Trim()).Distinct(StringComparer.Ordinal).ToList();
+                        : b.Bodies.Select(x => PreprocessorScanner.StripComments(x).Trim()).Distinct(StringComparer.Ordinal).ToList();
             }
             foreach (var (name, flags) in f.EmptyDefines)
             {
@@ -1501,7 +1501,7 @@ public abstract class TreeSitterFrontEnd : ICarveFrontEnd
             IReadOnlyList<string>? ps = d.Groups["p"].Success
                 ? d.Groups["p"].Value.Trim('(', ')').Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 : null;
-            l.Add((ps, d.Groups["b"].Value));
+            l.Add((ps, PreprocessorScanner.StripComments(d.Groups["b"].Value).Trim()));   // `"a.h" /* board A */`: the comment isn't the value
         }
         List<(IReadOnlyList<string>? Params, string Body)>? Defs(string n)
         {

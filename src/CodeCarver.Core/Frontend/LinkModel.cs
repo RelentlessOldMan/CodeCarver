@@ -48,6 +48,13 @@ public sealed class LinkModel
 
     /// <summary>Of <see cref="ArchivesNotFromLog"/>, <c>-l</c> libraries found nowhere though a <c>-L</c> directory is the build's.</summary>
     public int UnresolvedLibraries { get; private set; }
+    readonly List<string> _unresolvedLibraryNames = new();
+    /// <summary>The names (as after <c>-l</c>) of the <see cref="UnresolvedLibraries"/>.</summary>
+    public IReadOnlyList<string> UnresolvedLibraryNames => _unresolvedLibraryNames;
+
+    /// <summary>Linked files no compile made that are under a toolchain's install directory (crt start/end objects, its
+    /// runtime archives): never the build's, so not in <see cref="InputsNotFromLog"/>.</summary>
+    public int InputsFromToolchain { get; private set; }
 
     /// <summary>Toolchain runtime libraries: a <c>-l</c> of one is never the build's own.</summary>
     static readonly HashSet<string> RuntimeLibs = new(StringComparer.Ordinal)
@@ -119,13 +126,21 @@ public sealed class LinkModel
             try { return Key(Path.GetFullPath(Path.IsPathFullyQualified(p) ? p : Path.Combine(fullDir(d), p))); }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
         }
+        // A linked file's path as the log spelled it (keys are upper-cased on Windows), to name it to the user.
+        var spelled = new Dictionary<string, string>(StringComparer.Ordinal);
+        void Spell(string key, string d, string p)
+        {
+            if (!spelled.ContainsKey(key)) spelled[key] = Path.GetFullPath(Path.IsPathFullyQualified(p) ? p : Path.Combine(fullDir(d), p));
+        }
 
         // Objects each source compiled to; and sources a link compiles itself.
         var objectsOf = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var sourceRel = new Dictionary<string, string>(StringComparer.Ordinal);   // full source -> rel
         var unmapped = new HashSet<string>(StringComparer.Ordinal);               // rels with a compile whose object we can't tell
+        var tools = links.Select(l => (l.Directory, l.Tool)).ToList();   // where the toolchain is installed: its files aren't the build's
         foreach (var cc in compiles)
         {
+            if (cc.Driver is { } drv) tools.Add((cc.Directory, drv));
             if (relOf(cc) is not { } rel) continue;
             if (Full(cc.Directory, cc.File) is { } fs) sourceRel[fs] = rel;
             if (!cc.Arguments.Contains("-c")) continue;   // a compile-and-link: the link step names the source
@@ -149,7 +164,7 @@ public sealed class LinkModel
             if (Full(s.Directory, a[i + 1]) is not { } archive) continue;
             if (!members.TryGetValue(archive, out var m)) members[archive] = m = new HashSet<string>(StringComparer.Ordinal);
             foreach (var x in a.Skip(i + 2))
-                if (!x.StartsWith('-') && Full(s.Directory, x) is { } f) m.Add(f);
+                if (!x.StartsWith('-') && Full(s.Directory, x) is { } f) { m.Add(f); Spell(f, s.Directory, x); }
         }
 
         var direct = new HashSet<string>(StringComparer.Ordinal);       // objects and sources a link takes whole
@@ -187,7 +202,7 @@ public sealed class LinkModel
                         if (Full(l.Directory, Path.Combine(d, f)) is { } full && members.ContainsKey(full)) { Archive(full); return; }
                 foreach (var d in libDirs)
                     foreach (var f in files)
-                        if (Full(l.Directory, Path.Combine(d, f)) is { } full && File.Exists(full)) { direct.Add(full); return; }
+                        if (Full(l.Directory, Path.Combine(d, f)) is { } full && File.Exists(full)) { direct.Add(full); Spell(full, l.Directory, Path.Combine(d, f)); return; }
                 unresolvedLibs.Add((name, libDirs.Select(d => Full(l.Directory, d)).Where(d => d is not null).Select(d => d!.TrimEnd('\\', '/')).ToList()));
             }
             for (var i = 0; i < a.Count; i++)
@@ -202,7 +217,7 @@ public sealed class LinkModel
                 if (x.StartsWith('-')) { LinkerArg(x); continue; }
                 if (Full(l.Directory, x) is not { } full) continue;
                 if (members.ContainsKey(full)) Archive(full);
-                else direct.Add(full);
+                else { direct.Add(full); Spell(full, l.Directory, x); }
             }
         }
         ArchivesSearched = archivesSearched.Count;
@@ -216,20 +231,28 @@ public sealed class LinkModel
             bool InRoot(string full) => full.StartsWith(rootKey, StringComparison.Ordinal) && full.Length > rootKey.Length
                                         && full[rootKey.Length] is '\\' or '/';
             bool HasExt(string full, string[] exts) => exts.Any(e => full.EndsWith(e, StringComparison.OrdinalIgnoreCase));
-            var notFromLog = direct.Concat(searched).Distinct(StringComparer.Ordinal).Where(full =>
-                !made.Contains(full) && !sourceRel.ContainsKey(full)
+            // A toolchain's own objects (crt start/end files) link from its install directory, which may sit in the root
+            // or where the build writes: they are never a compile the log skipped.
+            var toolRoots = ToolchainRoots(tools, Full, rootKey, made.Concat(sourceRel.Keys));
+            bool InToolchain(string full) => toolRoots.Any(t => full.StartsWith(t, StringComparison.Ordinal) && full.Length > t.Length
+                                                                && full[t.Length] is '\\' or '/');
+            var candidates = direct.Concat(searched).Distinct(StringComparer.Ordinal)
+                .Where(full => !made.Contains(full) && !sourceRel.ContainsKey(full)).ToList();
+            InputsFromToolchain = candidates.Count(InToolchain);
+            var notFromLog = candidates.Where(full => !InToolchain(full)
                 && (HasExt(full, ObjectExts) ? InRoot(full) || outDirs.Contains(Path.GetDirectoryName(full) ?? "")
                     : HasExt(full, ArchiveExts) && outDirs.Contains(Path.GetDirectoryName(full) ?? ""))).ToList();
             // A library found nowhere, searched in a directory of the build's (in the root, or where it writes): a prebuilt
             // one would be on disk, so the build made it in an earlier run, from sources this log may not compile. A
             // toolchain's runtime libraries are searched there too and are not.
-            var libsNotFromLog = unresolvedLibs.Count(u => !RuntimeLibs.Contains(u.Name)
-                && u.Dirs.Any(d => d == rootKey || InRoot(d) || outDirs.Contains(d)));
-            UnresolvedLibraries = libsNotFromLog;
-            InputsNotFromLog = notFromLog.Count + libsNotFromLog;
-            ArchivesNotFromLog = notFromLog.Count(f => HasExt(f, ArchiveExts)) + libsNotFromLog;
+            var libsNotFromLog = unresolvedLibs.Where(u => !RuntimeLibs.Contains(u.Name)
+                && u.Dirs.Any(d => d == rootKey || InRoot(d) || outDirs.Contains(d))).Select(u => u.Name).ToList();
+            _unresolvedLibraryNames.AddRange(libsNotFromLog.Distinct(StringComparer.Ordinal));
+            UnresolvedLibraries = libsNotFromLog.Count;
+            InputsNotFromLog = notFromLog.Count + libsNotFromLog.Count;
+            ArchivesNotFromLog = notFromLog.Count(f => HasExt(f, ArchiveExts)) + libsNotFromLog.Count;
             _objectsNotFromLog.AddRange(notFromLog.Where(f => HasExt(f, ObjectExts)));
-            _inputsNotFromLog.AddRange(notFromLog);
+            _inputsNotFromLog.AddRange(notFromLog.Select(k => spelled.GetValueOrDefault(k, k)));
         }
 
         foreach (var (full, rel) in sourceRel)
@@ -257,6 +280,38 @@ public sealed class LinkModel
             if (a[i].StartsWith("/Fo", StringComparison.OrdinalIgnoreCase) || a[i].StartsWith("-Fo", StringComparison.Ordinal)) return null;
         }
         return Path.ChangeExtension(Path.GetFileName(cc.File), ".o");
+    }
+
+    /// <summary>Install directories of the tools a log runs: the directory above a <c>bin</c>, else the tool's own; a bare
+    /// name is looked up on PATH. One that is, or holds, the root, or holds a file the build compiles or makes, is left
+    /// out: it can't tell the toolchain's files from the build's.</summary>
+    static List<string> ToolchainRoots(IEnumerable<(string Dir, string Tool)> tools, Func<string, string, string?> full, string rootKey,
+                                       IEnumerable<string> buildFiles)
+    {
+        var roots = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (dir, tool) in tools.Distinct())
+        {
+            string? path = null;
+            if (tool.IndexOfAny(new[] { '/', '\\' }) >= 0) path = full(dir, tool);
+            else
+                foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var c = Path.Combine(d, tool);
+                    if (File.Exists(c) || (OperatingSystem.IsWindows() && File.Exists(c + ".exe"))) { path = full(d, tool); break; }
+                }
+            if (Path.GetDirectoryName(path) is not { Length: > 0 } bin) continue;
+            var install = Path.GetFileName(bin).Equals("bin", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(bin) : bin;
+            if (install is null) continue;
+            install = install.TrimEnd('\\', '/');
+            if (install.Length < 3 || rootKey == install || rootKey.StartsWith(install + "\\", StringComparison.Ordinal)
+                || rootKey.StartsWith(install + "/", StringComparison.Ordinal)) continue;
+            roots.Add(install);
+        }
+        // One the build compiles in or writes to (a tool kept beside the output) isn't only the toolchain's: left out.
+        if (roots.Count > 0)
+            foreach (var f in buildFiles)
+                roots.RemoveWhere(t => f.StartsWith(t, StringComparison.Ordinal) && f.Length > t.Length && f[t.Length] is '\\' or '/');
+        return roots.ToList();
     }
 
     static string Key(string full) => OperatingSystem.IsWindows() ? full.Replace('/', '\\').ToUpperInvariant() : full;

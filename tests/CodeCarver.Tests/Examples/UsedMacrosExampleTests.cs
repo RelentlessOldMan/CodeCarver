@@ -136,6 +136,59 @@ public sealed class UsedMacrosExampleTests
         Assert.DoesNotContain("WARNING - build log 2", r.Output);
     }
 
+    /// <summary>A link run by a toolchain installed in the tree takes its crt start object, and a tree source has the
+    /// same name: the toolchain's own file, not a compile the log skipped, so the log reads as whole.</summary>
+    [Fact]
+    public void ALogLinkingTheToolchainsOwnObject_ReadsAsWhole()
+    {
+        using var r = new Run("[builds.main]\nbuildLogs = [\"inputs/build.log\", \"inputs/crt.log\"]\nusedMacros = [\"inputs/du\"]\n", d =>
+        {
+            var log = File.ReadAllText(Path.Combine(d, "inputs", "build.log"));
+            File.WriteAllText(Path.Combine(d, "inputs", "crt.log"), log
+                .Replace("gcc -o /build/used-macros/obj/app", "/build/used-macros/src/tools/kq-gcc/bin/gcc -o /build/used-macros/obj/app "
+                                                             + "/build/used-macros/src/tools/kq-gcc/lib/kq_crt0.o"));
+            File.WriteAllText(Path.Combine(d, "src", "kq_crt0.S"), "  .text\n");
+        });
+        Assert.True(r.Code == 0, r.Output);
+        var s = r.Summary("max");
+        Assert.True(s.Contains("buildLog.2.inputsFromToolchain = 1"), s + r.Output);
+        Assert.True(s.Contains("buildLog.2.inputsNotFromLog = 0"), s + r.Output);
+        Assert.Contains("link.logsNotWhole = 0", s);
+        Assert.DoesNotContain("WARNING - build log 2", r.Output);
+    }
+
+    /// <summary>A tool kept beside the build's output (its directory holds what the build writes) isn't a toolchain
+    /// install, so an object the log didn't compile there still counts: the log is partial.</summary>
+    [Fact]
+    public void AToolBesideTheOutput_DoesNotHideAPartialLog()
+    {
+        using var r = new Run("[builds.main]\nbuildLogs = [\"inputs/build.log\", \"inputs/part.log\"]\nusedMacros = [\"inputs/du\"]\n", d =>
+        {
+            var log = File.ReadAllText(Path.Combine(d, "inputs", "build.log"));
+            File.WriteAllText(Path.Combine(d, "inputs", "part.log"), log
+                .Replace("gcc -O0 -Wall -Iinc -MMD -c dma.c -o /build/used-macros/obj/dma.o\n", "")
+                .Replace("gcc -o /build/used-macros/obj/app", "/build/used-macros/obj/kq-ld -o /build/used-macros/obj/app"));
+        });
+        Assert.True(r.Code == 0, r.Output);
+        Assert.Contains("buildLog.2.inputsFromToolchain = 0", r.Summary("max"));
+        Assert.Contains("link.logsNotWhole = 1", r.Summary("max"));
+    }
+
+    /// <summary>A partial log's warning names the inputs it counted (local output only).</summary>
+    [Fact]
+    public void APartialLogsWarning_NamesItsInputs()
+    {
+        using var r = new Run("[builds.main]\nbuildLogs = [\"inputs/build.log\", \"inputs/part.log\"]\nusedMacros = [\"inputs/du\"]\n", d =>
+        {
+            var log = File.ReadAllText(Path.Combine(d, "inputs", "build.log"));
+            File.WriteAllText(Path.Combine(d, "inputs", "part.log"), log.Replace("gcc -O0 -Wall -Iinc -MMD -c dma.c -o /build/used-macros/obj/dma.o\n", ""));
+        });
+        Assert.True(r.Code == 0, r.Output);
+        Assert.Contains("buildLog.2.inputsWithSourceInTree = 1", r.Summary("max"));
+        Assert.Contains("WARNING - build log 2", r.Output);
+        Assert.Matches(@"They are: [^\r\n]*dma\.o\.", r.Output);
+    }
+
     /// <summary>Another chip's variant of a compiled function: kept, since the carve resolves the call by name, but the
     /// build compiles the other one, so the stage still carves from the names and drops what only the variant uses.</summary>
     [Fact]
