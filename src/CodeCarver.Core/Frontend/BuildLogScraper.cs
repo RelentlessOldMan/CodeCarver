@@ -50,10 +50,11 @@ public static class BuildLogScraper
     public static IReadOnlyList<CompileCommand> Parse(string log, ScrapeOptions? options) => Scan(log, options, steps: null);
 
     /// <summary>What a link or archive command in a text log did: <see cref="ToolStepKind.Link"/> is a compiler driver run
-    /// without <c>-c</c> (or a linker run directly), <see cref="ToolStepKind.Archive"/> an <c>ar</c> run. Arguments as
-    /// written, response files spliced in (<see cref="Incomplete"/> when one could not be read).</summary>
+    /// without <c>-c</c> (or a linker run directly), <see cref="ToolStepKind.Archive"/> an <c>ar</c> run,
+    /// <see cref="ToolStepKind.Compile"/> a driver run with <c>-c</c> on no source file (a preprocessed <c>.i</c> the build
+    /// wrote). Arguments as written, response files spliced in (<see cref="Incomplete"/> when one could not be read).</summary>
     public sealed record ToolStep(ToolStepKind Kind, string Tool, IReadOnlyList<string> Arguments, string Directory, bool Incomplete);
-    public enum ToolStepKind { Link, Archive }
+    public enum ToolStepKind { Link, Archive, Compile }
 
     /// <summary>The link and archive commands of a text log (none for a compile_commands.json, which has none), with
     /// the working directory tracked as for <see cref="Parse(string, ScrapeOptions?)"/>.</summary>
@@ -155,7 +156,16 @@ public static class BuildLogScraper
                     if (ci < 0 || !cmd.Skip(ci + 1).Any(IsSourceFile)) continue;
                 }
                 var cargs = cmd.GetRange(ci + 1, cmd.Count - ci - 1);
+                var before = results.Count;
                 AddCommand(results, cmd[ci], cargs, dir, file: null, options, alternatives);
+                // A -c run on a file the build made itself (`clang -x assembler -c x.i -o x.o` after `clang -E x.s > x.i`)
+                // isn't a compile of a source, but its object is the build's.
+                if (steps is not null && results.Count == before && cargs.Contains("-c"))
+                {
+                    var incomplete = false;
+                    steps.Add(new ToolStep(ToolStepKind.Compile, cmd[ci], ExpandResponseFiles(cargs, dir, options, ref incomplete, depth: 0), dir, incomplete));
+                    continue;
+                }
                 // A driver run that doesn't stop before linking links (its sources too: `gcc main.c x.o -o app`).
                 if (steps is not null && !cargs.Any(a => a is "-c" or "-S" or "-E" or "-M" or "-MM" or "/c" or "/E" or "/P"))
                 {

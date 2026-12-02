@@ -138,17 +138,39 @@ public sealed class LinkModel
         var sourceRel = new Dictionary<string, string>(StringComparer.Ordinal);   // full source -> rel
         var unmapped = new HashSet<string>(StringComparer.Ordinal);               // rels with a compile whose object we can't tell
         var tools = links.Select(l => (l.Directory, l.Tool)).ToList();   // where the toolchain is installed: its files aren't the build's
+        var preprocessed = new Dictionary<string, string>(StringComparer.Ordinal);   // full .i an -E run wrote -> its source's rel
         foreach (var cc in compiles)
         {
             if (cc.Driver is { } drv) tools.Add((cc.Directory, drv));
             if (relOf(cc) is not { } rel) continue;
             if (Full(cc.Directory, cc.File) is { } fs) sourceRel[fs] = rel;
+            if (cc.Arguments.Contains("-E"))
+            {
+                if (PreprocessedTo(cc.Arguments) is { } pi && Full(cc.Directory, pi) is { } pf) preprocessed[pf] = rel;
+                continue;
+            }
             if (!cc.Arguments.Contains("-c")) continue;   // a compile-and-link: the link step names the source
             var o = ObjectOf(cc);
             var full = o is null ? null : Full(cc.Directory, o);
             if (full is null) { unmapped.Add(rel); continue; }
             if (!objectsOf.TryGetValue(rel, out var set)) objectsOf[rel] = set = new HashSet<string>(StringComparer.Ordinal);
             set.Add(full);
+        }
+        // -c runs on a file the build wrote (a .i from an -E run): their objects are the build's, credited to the source
+        // the .i was preprocessed from.
+        var madeFromOwnFiles = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var s in stepList.Where(s => s.Kind == BuildLogScraper.ToolStepKind.Compile))
+        {
+            tools.Add((s.Directory, s.Tool));
+            var input = InputOf(s.Arguments);
+            var o = OutputOf(s.Arguments) ?? (input is null ? null : Path.ChangeExtension(Path.GetFileName(input), ".o"));
+            if (o is null || Full(s.Directory, o) is not { } full) continue;
+            madeFromOwnFiles.Add(full);
+            if (input is not null && Full(s.Directory, input) is { } fi && preprocessed.TryGetValue(fi, out var rel))
+            {
+                if (!objectsOf.TryGetValue(rel, out var set)) objectsOf[rel] = set = new HashSet<string>(StringComparer.Ordinal);
+                set.Add(full);
+            }
         }
 
         var members = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -173,6 +195,7 @@ public sealed class LinkModel
         // -l libraries no archive command built: an existing file is read as an archive named on the line; one found
         // nowhere is judged below by its -L directories (an up-to-date library of the build's own isn't in its log).
         var unresolvedLibs = new List<(string Name, List<string> Dirs)>();
+        var sysroots = new HashSet<string>(StringComparer.Ordinal);   // the links' --sysroot: the toolchain's libraries are there
         foreach (var l in links)
         {
             var a = l.Arguments;
@@ -181,6 +204,8 @@ public sealed class LinkModel
             {
                 if (a[i] == "-L" && i + 1 < a.Count) libDirs.Add(a[++i]);
                 else if (a[i].StartsWith("-L", StringComparison.Ordinal) && a[i].Length > 2) libDirs.Add(a[i][2..]);
+                else if (a[i] is "--sysroot" or "-isysroot" && i + 1 < a.Count) { if (Full(l.Directory, a[++i]) is { } sr) sysroots.Add(sr); }
+                else if (a[i].StartsWith("--sysroot=", StringComparison.Ordinal) && Full(l.Directory, a[i][10..]) is { } sr) sysroots.Add(sr);
             }
             var whole = false;
             void Archive(string full)
@@ -196,7 +221,7 @@ public sealed class LinkModel
             }
             void Library(string name)
             {
-                var files = name.StartsWith(':') ? new[] { name[1..] } : new[] { $"lib{name}.a", $"{name}.lib", $"lib{name}.lib" };
+                var files = LibraryFiles(name);
                 foreach (var d in libDirs)
                     foreach (var f in files)
                         if (Full(l.Directory, Path.Combine(d, f)) is { } full && members.ContainsKey(full)) { Archive(full); return; }
@@ -209,7 +234,7 @@ public sealed class LinkModel
             {
                 var x = a[i];
                 if (x is "-o" or "-T" or "-Map" or "-e" or "-u" or "-x" or "-MF" or "-MT" or "-MQ" or "-include" or "-isystem"
-                         or "-I" or "-D" or "-U" or "-L" or "--entry" or "--undefined" or "--script" or "-z") { i++; continue; }
+                         or "-I" or "-D" or "-U" or "-L" or "--entry" or "--undefined" or "--script" or "-z" or "--sysroot" or "-isysroot") { i++; continue; }
                 if (x == "-Xlinker" && i + 1 < a.Count) { LinkerArg(a[++i]); continue; }
                 if (x.StartsWith("-Wl,", StringComparison.Ordinal)) { foreach (var p in x[4..].Split(',')) LinkerArg(p); continue; }
                 if (x == "-l" && i + 1 < a.Count) { Library(a[++i]); continue; }
@@ -225,6 +250,7 @@ public sealed class LinkModel
         if (root is not null)
         {
             var made = new HashSet<string>(objectsOf.Values.SelectMany(o => o), StringComparer.Ordinal);
+            made.UnionWith(madeFromOwnFiles);
             made.UnionWith(members.Keys);
             var outDirs = made.Select(Path.GetDirectoryName).Where(d => d is not null).Select(d => d!).ToHashSet(StringComparer.Ordinal);
             var rootKey = Key(Path.GetFullPath(root)).TrimEnd('\\', '/');
@@ -244,9 +270,22 @@ public sealed class LinkModel
                     : HasExt(full, ArchiveExts) && outDirs.Contains(Path.GetDirectoryName(full) ?? ""))).ToList();
             // A library found nowhere, searched in a directory of the build's (in the root, or where it writes): a prebuilt
             // one would be on disk, so the build made it in an earlier run, from sources this log may not compile. A
-            // toolchain's runtime libraries are searched there too and are not.
-            var libsNotFromLog = unresolvedLibs.Where(u => !RuntimeLibs.Contains(u.Name)
-                && u.Dirs.Any(d => d == rootKey || InRoot(d) || outDirs.Contains(d))).Select(u => u.Name).ToList();
+            // toolchain's runtime libraries are searched there too and are not: a known name, or one the toolchain's install
+            // or the link's --sysroot holds.
+            var libRoots = toolRoots.Concat(sysroots.Select(s => s.TrimEnd('\\', '/'))
+                .Where(s => s.Length >= 3 && s != rootKey && !rootKey.StartsWith(s + "\\", StringComparison.Ordinal)
+                            && !rootKey.StartsWith(s + "/", StringComparison.Ordinal))).Distinct(StringComparer.Ordinal).ToList();
+            var inToolchainLib = new Dictionary<string, bool>(StringComparer.Ordinal);
+            bool ToolchainLibrary(string name)
+            {
+                if (RuntimeLibs.Contains(name)) return true;
+                if (!inToolchainLib.TryGetValue(name, out var found))
+                    inToolchainLib[name] = found = LibraryFiles(name).Any(f => libRoots.Any(r => HoldsFile(r, f)));
+                return found;
+            }
+            var libsBuildDir = unresolvedLibs.Where(u => u.Dirs.Any(d => d == rootKey || InRoot(d) || outDirs.Contains(d))).ToList();
+            InputsFromToolchain += libsBuildDir.Count(u => ToolchainLibrary(u.Name));
+            var libsNotFromLog = libsBuildDir.Where(u => !ToolchainLibrary(u.Name)).Select(u => u.Name).ToList();
             _unresolvedLibraryNames.AddRange(libsNotFromLog.Distinct(StringComparer.Ordinal));
             UnresolvedLibraries = libsNotFromLog.Count;
             InputsNotFromLog = notFromLog.Count + libsNotFromLog.Count;
@@ -280,6 +319,64 @@ public sealed class LinkModel
             if (a[i].StartsWith("/Fo", StringComparison.OrdinalIgnoreCase) || a[i].StartsWith("-Fo", StringComparison.Ordinal)) return null;
         }
         return Path.ChangeExtension(Path.GetFileName(cc.File), ".o");
+    }
+
+    /// <summary>The file names a <c>-l</c> of <paramref name="name"/> finds.</summary>
+    static string[] LibraryFiles(string name) =>
+        name.StartsWith(':') ? new[] { name[1..] } : new[] { $"lib{name}.a", $"{name}.lib", $"lib{name}.lib" };
+
+    /// <summary>Does <paramref name="dir"/> or a directory below it (a few levels: lib/, lib/clang/17/lib/baremetal/)
+    /// hold <paramref name="file"/>?</summary>
+    static bool HoldsFile(string dir, string file)
+    {
+        try
+        {
+            return Directory.Exists(dir) && Directory.EnumerateFiles(dir, file, new EnumerationOptions
+                { RecurseSubdirectories = true, MaxRecursionDepth = 6, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive }).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
+    }
+
+    // Options of a compiler driver that take the next argument.
+    static readonly HashSet<string> ValueOptions = new(StringComparer.Ordinal)
+    {
+        "-o", "-x", "-I", "-D", "-U", "-include", "-imacros", "-isystem", "-iquote", "-idirafter", "-isysroot", "--sysroot",
+        "-MF", "-MT", "-MQ", "-target", "-arch", "-Xclang", "-Xassembler", "-Xlinker", "-Xpreprocessor", "-mllvm", "-T", "-L",
+    };
+
+    /// <summary>The file a driver run reads: its one argument that isn't an option or an option's value.</summary>
+    static string? InputOf(IReadOnlyList<string> a)
+    {
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (ValueOptions.Contains(a[i]) || a[i] is ">" or ">>") { i++; continue; }
+            if (a[i].StartsWith('-') || a[i].StartsWith('>')) continue;
+            return a[i];
+        }
+        return null;
+    }
+
+    /// <summary>A driver run's <c>-o</c>, or null.</summary>
+    static string? OutputOf(IReadOnlyList<string> a)
+    {
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (a[i] == "-o") return i + 1 < a.Count ? a[i + 1] : null;
+            if (a[i].StartsWith("-o", StringComparison.Ordinal) && a[i].Length > 2) return a[i][2..];
+        }
+        return null;
+    }
+
+    /// <summary>Where an <c>-E</c> run writes: its <c>-o</c>, else the file its output is redirected to (<c>&gt; x.i</c>).</summary>
+    static string? PreprocessedTo(IReadOnlyList<string> a)
+    {
+        if (OutputOf(a) is { } o) return o;
+        for (var i = 0; i < a.Count; i++)
+        {
+            if (a[i] is ">" or "1>") return i + 1 < a.Count ? a[i + 1] : null;
+            if (a[i].Length > 1 && a[i][0] == '>' && a[i][1] != '>') return a[i][1..];
+        }
+        return null;
     }
 
     /// <summary>Install directories of the tools a log runs: the directory above a <c>bin</c>, else the tool's own; a bare

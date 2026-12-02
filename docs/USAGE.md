@@ -105,7 +105,9 @@ Every carve is sound with just `entryPoints`. Each extra input lets it carve **t
 > date, shows them here (`link.archivesNotFromLog` of them archives). A `-l` library no archive command built and
 > no `-L` directory holds, searched in a directory in the carve root or one the log writes to, counts as one of those
 > archives (`link.unresolvedLibraries`): a prebuilt library would be on disk. A toolchain's runtime libraries (`-lc`,
-> `-lm`, `-lgcc` ...) never count. At `0` (`link.coversTheImages = 1`) no compile
+> `-lm`, `-lgcc` ..., and any library the install directory of a tool the log runs, or the link's `--sysroot`, holds)
+> never count. An object a `-c` run writes from a file the build made itself (`clang -E x.s > x.i`, then
+> `clang -x assembler -c x.i -o x.o`) is the log's own, credited to the source the `.i` was preprocessed from. At `0` (`link.coversTheImages = 1`) no compile
 > the log lacks is in an image. Otherwise a source file no compile in the log names is in an image only if one of those
 > objects is named after it (`a.o`, `a.obj`, `a.c.o`; of several files with that name, the ones whose directories
 > best match the object's), or, if one of those archives could hold it, when the image
@@ -119,7 +121,8 @@ Every carve is sound with just `entryPoints`. Each extra input lets it carve **t
 > archive whose members, no source in the tree is named for was shipped built (a vendor library or blob): a log whose
 > only such inputs are these reads as whole, and a note says so (`link.logsLinkingOnlyPrebuilt`). Files under the
 > install directory of a tool the log runs (the crt start and end objects a link takes, even from a toolchain kept in
-> the tree) are the toolchain's and never count (`buildLog.<n>.inputsFromToolchain`). A log of the first kind is
+> the tree), and the toolchain's `-l` libraries the build's own directories don't hold, are the toolchain's and never
+> count (`buildLog.<n>.inputsFromToolchain`). A log of the first kind is
 > incremental or partial, or links another log's output; the carve treats the logs together either way, so this
 > only says which log to capture again.
 

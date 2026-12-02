@@ -689,7 +689,8 @@ public static class CarveCommand
                 Directory = MapPath(t.Directory),
                 Tool = MapPath(t.Tool),   // a toolchain in the tree: its install dir holds the crt objects the link takes
                 Arguments = CompilerPreprocess.MapArguments(t.Arguments, MapPath)
-                    .Select(a => a.StartsWith("-L", StringComparison.Ordinal) && a.Length > 2 ? "-L" + MapPath(a[2..]) : a).ToList(),
+                    .Select(a => a.StartsWith("-L", StringComparison.Ordinal) && a.Length > 2 ? "-L" + MapPath(a[2..])
+                        : a.StartsWith("--sysroot=", StringComparison.Ordinal) ? "--sysroot=" + MapPath(a[10..]) : a).ToList(),
             }));
             // A configured build log that yields nothing is a configuration error, not "no #ifdef config" (BL3).
             if (cmds.Count == 0)
@@ -2735,8 +2736,13 @@ public static class CarveCommand
                         // Named here (local output only), so the log's owner can see which inputs to look at.
                         var named = suspectFiles.Select(f => Path.GetRelativePath(dir, f))
                             .Concat(one.UnresolvedLibraryNames.Select(n => $"-l{n} (found nowhere)")).ToList();
-                        err.WriteLine($"  build   : WARNING - build log {i + 1} ('{log}'): its links take {suspect:N0} object(s) or archive(s) "
-                            + "no compile in it wrote, named for a source in the tree. Likely an incremental or partial log (or one that links "
+                        var what = string.Join(" and ", new[]
+                        {
+                            suspectFiles.Count > 0 ? $"{suspectFiles.Count:N0} object(s) or archive(s) no compile in it wrote, named for a source in the tree" : null,
+                            one.UnresolvedLibraries > 0 ? $"{one.UnresolvedLibraries:N0} -l librar(ies) found nowhere, searched in the build's own directories" : null,
+                        }.Where(s => s is not null));
+                        err.WriteLine($"  build   : WARNING - build log {i + 1} ('{log}'): its links take {what}. "
+                            + "Likely an incremental or partial log (or one that links "
                             + "another build's output): capture a clean, full build. They are: "
                             + string.Join(", ", named.Take(10)) + (named.Count > 10 ? $", and {named.Count - 10:N0} more" : "") + ".");
                     }

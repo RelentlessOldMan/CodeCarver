@@ -157,6 +157,58 @@ public sealed class UsedMacrosExampleTests
         Assert.DoesNotContain("WARNING - build log 2", r.Output);
     }
 
+    /// <summary>An assembler source built in two steps, preprocessed to a .i by a redirect and that .i assembled: the
+    /// object is the log's own, so the log reads as whole.</summary>
+    [Fact]
+    public void ATwoStepAssemble_WritesItsObject()
+    {
+        using var r = new Run("[builds.main]\nbuildLogs = [\"inputs/build.log\", \"inputs/asm.log\"]\nusedMacros = [\"inputs/du\"]\n", d =>
+        {
+            var log = File.ReadAllText(Path.Combine(d, "inputs", "build.log"));
+            File.WriteAllText(Path.Combine(d, "inputs", "asm.log"), log.Replace("gcc -o /build/used-macros/obj/app",
+                "gcc -E -x assembler-with-cpp -Iinc kq_start.s > /build/used-macros/obj/kq_start.i\n"
+                + "gcc -x assembler -c /build/used-macros/obj/kq_start.i -o /build/used-macros/obj/kq_start.o\n"
+                + "gcc -o /build/used-macros/obj/app /build/used-macros/obj/kq_start.o"));
+            File.WriteAllText(Path.Combine(d, "src", "kq_start.s"), "  .globl kq_start\nkq_start:\n");
+        });
+        Assert.True(r.Code == 0, r.Output);
+        var s = r.Summary("max");
+        Assert.True(s.Contains("buildLog.2.inputsNotFromLog = 0"), s + r.Output);
+        Assert.Contains("link.logsNotWhole = 0", s);
+        Assert.DoesNotContain("WARNING - build log 2", r.Output);
+    }
+
+    /// <summary>A <c>-l</c> library the link's <c>--sysroot</c> holds is the toolchain's, though the build's own -L
+    /// directories don't have it; one found nowhere is named as a library, not as a file with a source in the tree.</summary>
+    [Fact]
+    public void ALibraryInTheSysroot_IsTheToolchains()
+    {
+        const string Cfg = "[builds.main]\nbuildLogs = [\"inputs/build.log\", \"inputs/rt.log\"]\nusedMacros = [\"inputs/du\"]\n";
+        void Log(string d)
+        {
+            var log = File.ReadAllText(Path.Combine(d, "inputs", "build.log"));
+            File.WriteAllText(Path.Combine(d, "inputs", "rt.log"), log.Replace("/obj/dma.o\ngcc -E",
+                "/obj/dma.o --sysroot=/build/used-macros/src/tools/kq-sys -L/build/used-macros/obj -lkq_rt\ngcc -E"));
+        }
+        using (var r = new Run(Cfg, d =>
+               {
+                   Log(d);
+                   Directory.CreateDirectory(Path.Combine(d, "src", "tools", "kq-sys", "lib", "kq-v7"));
+                   File.WriteAllText(Path.Combine(d, "src", "tools", "kq-sys", "lib", "kq-v7", "libkq_rt.a"), "!<arch>\n");
+               }))
+        {
+            Assert.True(r.Code == 0, r.Output);
+            var s = r.Summary("max");
+            Assert.True(s.Contains("buildLog.2.inputsFromToolchain = 1"), s + r.Output);
+            Assert.Contains("buildLog.2.inputsNotFromLog = 0", s);
+            Assert.Contains("link.logsNotWhole = 0", s);
+        }
+        using var missing = new Run(Cfg, Log);
+        Assert.True(missing.Code == 0, missing.Output);
+        Assert.Contains("link.logsNotWhole = 1", missing.Summary("max"));
+        Assert.Matches(@"its links take 1 -l librar\(ies\) found nowhere[^\r\n]*They are: -lkq_rt \(found nowhere\)\.", missing.Output);
+    }
+
     /// <summary>A tool kept beside the build's output (its directory holds what the build writes) isn't a toolchain
     /// install, so an object the log didn't compile there still counts: the log is partial.</summary>
     [Fact]
